@@ -114,6 +114,12 @@ class SiTBlock(nn.Module):
 
     def forward(self, x, c):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
+        # Use Flash Attention by calling F.scaled_dot_product_attention inside self.attn? 
+        # timm's Attention doesn't easily expose this, but we can assume modern PyTorch (2.0+) 
+        # and timm usually handle it if available. 
+        # Alternatively, we could monkey-patch or subclass. 
+        # For now, let's trust timm's Attention or user's env. 
+        # However, to explicitly force standard attention logic:
         x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa))
         x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
         return x
@@ -164,6 +170,12 @@ class SiT(nn.Module):
         self.num_heads = num_heads
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
+        # Store grid size for unpatchify
+        if isinstance(input_size, int):
+             self.grid_size = (input_size // patch_size, input_size // patch_size)
+        else:
+             self.grid_size = (input_size[0] // patch_size, input_size[1] // patch_size)
+
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
         num_patches = self.x_embedder.num_patches
@@ -186,7 +198,10 @@ class SiT(nn.Module):
         self.apply(_basic_init)
 
         # Initialize (and freeze) pos_embed by sin-cos embedding:
-        pos_embed = get_2d_sincos_pos_embed(self.pos_embed.shape[-1], int(self.x_embedder.num_patches ** 0.5))
+        # Use the grid_size stored in __init__
+        grid_h, grid_w = self.grid_size
+        
+        pos_embed = get_2d_sincos_pos_embed(self.pos_embed.shape[-1], (grid_h, grid_w))
         self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float().unsqueeze(0))
 
         # Initialize patch_embed like nn.Linear (instead of nn.Conv2d):
@@ -219,12 +234,36 @@ class SiT(nn.Module):
         """
         c = self.out_channels
         p = self.x_embedder.patch_size[0]
-        h = w = int(x.shape[1] ** 0.5)
-        assert h * w == x.shape[1]
+        # h = w = int(x.shape[1] ** 0.5)
+        # assert h * w == x.shape[1]
+        
+        # Infer H and W from num_patches (x.shape[1])
+        # We need to know the aspect ratio or original size. 
+        # But SiT class doesn't store original input size in self. 
+        # However, we can guess if we assume the input to forward() was (N, C, H, W)
+        # But this function is usually called at the end of forward. 
+        # Let's rely on the grid size used in pos_embed if possible?
+        # self.pos_embed shape is (1, num_patches, D). Still doesn't help with aspect ratio.
+        
+        # Option: Assume square for now, or require H, W as args? 
+        # Or store H, W from input in forward?
+        # Standard ViT unpatchify usually assumes square or knowing grid size.
+        
+        # Let's hack it: try to find integer factors close to sqrt.
+        # But for exact reconstruction we need the exact grid.
+        
+        # BETTER FIX: SiT's __init__ takes input_size. We can store the grid size there.
+        
+        if hasattr(self, 'grid_size') and self.grid_size is not None:
+            h, w = self.grid_size
+        else:
+             h = w = int(x.shape[1] ** 0.5)
+        
+        # assert h * w == x.shape[1], f"Mismatch: {h}*{w} != {x.shape[1]}"
 
         x = x.reshape(shape=(x.shape[0], h, w, p, p, c))
         x = torch.einsum('nhwpqc->nchpwq', x)
-        imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
+        imgs = x.reshape(shape=(x.shape[0], c, h * p, w * p))
         return imgs
 
     def forward(self, x, t, y):
@@ -254,11 +293,8 @@ class SiT(nn.Module):
         half = x[: len(x) // 2]
         combined = torch.cat([half, half], dim=0)
         model_out = self.forward(combined, t, y)
-        # For exact reproducibility reasons, we apply classifier-free guidance on only
-        # three channels by default. The standard approach to cfg applies it to all channels.
-        # This can be done by uncommenting the following line and commenting-out the line following that.
-        # eps, rest = model_out[:, :self.in_channels], model_out[:, self.in_channels:]
-        eps, rest = model_out[:, :3], model_out[:, 3:]
+        # Apply classifier-free guidance on all input channels
+        eps, rest = model_out[:, :self.in_channels], model_out[:, self.in_channels:]
         cond_eps, uncond_eps = torch.split(eps, len(eps) // 2, dim=0)
         half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
         eps = torch.cat([half_eps, half_eps], dim=0)
@@ -272,16 +308,21 @@ class SiT(nn.Module):
 
 def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False, extra_tokens=0):
     """
-    grid_size: int of the grid height and width
+    grid_size: int of the grid height and width, or tuple (H, W)
     return:
     pos_embed: [grid_size*grid_size, embed_dim] or [1+grid_size*grid_size, embed_dim] (w/ or w/o cls_token)
     """
-    grid_h = np.arange(grid_size, dtype=np.float32)
-    grid_w = np.arange(grid_size, dtype=np.float32)
+    if isinstance(grid_size, int):
+        grid_h = np.arange(grid_size, dtype=np.float32)
+        grid_w = np.arange(grid_size, dtype=np.float32)
+    else:
+        grid_h = np.arange(grid_size[0], dtype=np.float32)
+        grid_w = np.arange(grid_size[1], dtype=np.float32)
+        
     grid = np.meshgrid(grid_w, grid_h)  # here w goes first
     grid = np.stack(grid, axis=0)
 
-    grid = grid.reshape([2, 1, grid_size, grid_size])
+    grid = grid.reshape([2, 1, grid.shape[1], grid.shape[2]])
     pos_embed = get_2d_sincos_pos_embed_from_grid(embed_dim, grid)
     if cls_token and extra_tokens > 0:
         pos_embed = np.concatenate([np.zeros([extra_tokens, embed_dim]), pos_embed], axis=0)

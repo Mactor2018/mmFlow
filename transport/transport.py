@@ -131,8 +131,8 @@ class Transport:
         t, x0, x1 = self.sample(x1)
         t, xt, ut = self.path_sampler.plan(t, x0, x1)
         model_output = model(xt, t, **model_kwargs)
-        B, *_, C = xt.shape
-        assert model_output.size() == (B, *xt.size()[1:-1], C)
+        # 数据格式为 (B, C, H, W)，确保输出和输入形状一致
+        assert model_output.size() == xt.size(), f"Output shape {model_output.size()} != input shape {xt.size()}"
 
         terms = {}
         terms['pred'] = model_output

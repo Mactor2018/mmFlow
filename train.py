@@ -23,11 +23,11 @@ from time import time
 import argparse
 import logging
 import os
+from dataset import PST900Dataset # Import Custom Dataset
 
 from models import SiT_models
 from download import find_model
 from transport import create_transport, Sampler
-from diffusers.models import AutoencoderKL
 from train_utils import parse_transport_args
 import wandb_utils
 
@@ -137,57 +137,52 @@ def main(args):
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory created at {experiment_dir}")
 
-        entity = os.environ["ENTITY"]
-        project = os.environ["PROJECT"]
         if args.wandb:
+            entity = os.environ.get("ENTITY", "default_entity")
+            project = os.environ.get("PROJECT", "SiT-RGBT")
             wandb_utils.initialize(args, entity, experiment_name, project)
     else:
         logger = create_logger(None)
 
     # Create model:
-    assert args.image_size % 8 == 0, "Image size must be divisible by 8 (for the VAE encoder)."
-    latent_size = args.image_size // 8
     model = SiT_models[args.model](
-        input_size=latent_size,
-        num_classes=args.num_classes
+        input_size=args.image_size,
+        num_classes=args.num_classes,
+        in_channels=4, # RGB (3) + Thermal (1)
     )
 
     # Note that parameter initialization is done within the SiT constructor
     ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
 
-    if args.ckpt is not None:
-        ckpt_path = args.ckpt
-        state_dict = find_model(ckpt_path)
-        model.load_state_dict(state_dict["model"])
-        ema.load_state_dict(state_dict["ema"])
-        opt.load_state_dict(state_dict["opt"])
-        args = state_dict["args"]
-
-    requires_grad(ema, False)
-    
+    # Wrap model with DDP
     model = DDP(model.to(device), device_ids=[device])
+    
+    # Create transport for flow matching
     transport = create_transport(
         args.path_type,
         args.prediction,
         args.loss_weight,
         args.train_eps,
         args.sample_eps
-    )  # default: velocity; 
+    )
     transport_sampler = Sampler(transport)
-    vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
     logger.info(f"SiT Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
     # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0)
 
+    if args.ckpt is not None:
+        ckpt_path = args.ckpt
+        state_dict = find_model(ckpt_path)
+        model.module.load_state_dict(state_dict["model"])
+        ema.load_state_dict(state_dict["ema"])
+        opt.load_state_dict(state_dict["opt"])
+        args = state_dict["args"]
+    
+    requires_grad(ema, False)
+
     # Setup data:
-    transform = transforms.Compose([
-        transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.image_size)),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5], inplace=True)
-    ])
-    dataset = ImageFolder(args.data_path, transform=transform)
+    dataset = PST900Dataset(args.data_path, image_size=args.image_size)
     sampler = DistributedSampler(
         dataset,
         num_replicas=dist.get_world_size(),
@@ -218,16 +213,21 @@ def main(args):
     start_time = time()
 
     # Labels to condition the model with (feel free to change):
-    ys = torch.randint(1000, size=(local_batch_size,), device=device)
+    ys = torch.randint(1000, size=(local_batch_size,), device=device) # Should align with dataset outputs if using conditional gen
     use_cfg = args.cfg_scale > 1.0
     # Create sampling noise:
     n = ys.size(0)
-    zs = torch.randn(n, 4, latent_size, latent_size, device=device)
+    if isinstance(args.image_size, int):
+        h = w = args.image_size
+    else:
+        h, w = args.image_size
+        
+    zs = torch.randn(n, 4, h, w, device=device)
 
     # Setup classifier-free guidance:
     if use_cfg:
         zs = torch.cat([zs, zs], 0)
-        y_null = torch.tensor([1000] * n, device=device)
+        y_null = torch.tensor([args.num_classes] * n, device=device)  # 使用 num_classes 而非硬编码
         ys = torch.cat([ys, y_null], 0)
         sample_model_kwargs = dict(y=ys, cfg_scale=args.cfg_scale)
         model_fn = ema.forward_with_cfg
@@ -242,12 +242,10 @@ def main(args):
         for x, y in loader:
             x = x.to(device)
             y = y.to(device)
-            with torch.no_grad():
-                # Map input images to latent space + normalize latents:
-                x = vae.encode(x).latent_dist.sample().mul_(0.18215)
             model_kwargs = dict(y=y)
-            loss_dict = transport.training_losses(model, x, model_kwargs)
-            loss = loss_dict["loss"].mean()
+            with torch.cuda.amp.autocast(dtype=torch.bfloat16):
+                loss_dict = transport.training_losses(model, x, model_kwargs)
+                loss = loss_dict["loss"].mean()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -300,8 +298,7 @@ def main(args):
 
                     if use_cfg: #remove null samples
                         samples, _ = samples.chunk(2, dim=0)
-                    samples = vae.decode(samples / 0.18215).sample
-                    out_samples = torch.zeros((args.global_batch_size, 3, args.image_size, args.image_size), device=device)
+                    out_samples = torch.zeros((args.global_batch_size, 4, h, w), device=device)
                     dist.all_gather_into_tensor(out_samples, samples)
 
                 if args.wandb:
@@ -320,13 +317,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-path", type=str, required=True)
     parser.add_argument("--results-dir", type=str, default="results")
-    parser.add_argument("--model", type=str, choices=list(SiT_models.keys()), default="SiT-XL/2")
-    parser.add_argument("--image-size", type=int, choices=[256, 512], default=256)
+    parser.add_argument("--model", type=str, choices=list(SiT_models.keys()), default="SiT-XL/8")
+    parser.add_argument("--image-size", type=int, nargs='+', default=[256], help="Image size (H, W) or S")
     parser.add_argument("--num-classes", type=int, default=1000)
     parser.add_argument("--epochs", type=int, default=1400)
     parser.add_argument("--global-batch-size", type=int, default=256)
     parser.add_argument("--global-seed", type=int, default=0)
-    parser.add_argument("--vae", type=str, choices=["ema", "mse"], default="ema")  # Choice doesn't affect training
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=50_000)
@@ -338,4 +334,14 @@ if __name__ == "__main__":
 
     parse_transport_args(parser)
     args = parser.parse_args()
+    
+    # Process image_size arg
+    if isinstance(args.image_size, list):
+        if len(args.image_size) == 1:
+            args.image_size = args.image_size[0]
+        elif len(args.image_size) == 2:
+            args.image_size = tuple(args.image_size)  # 转换为 tuple
+        else:
+            raise ValueError("image-size arg must be 1 or 2 integers (S) or (H W)")
+    
     main(args)

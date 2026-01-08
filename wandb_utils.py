@@ -43,9 +43,29 @@ def log(stats, step=None):
 
 
 def log_image(sample, step=None):
+    """
+    Log image samples to wandb.
+    Supports 4-channel (RGB + Thermal) images by splitting them.
+    """
     if is_main_process():
-        sample = array2grid(sample)
-        wandb.log({f"samples": wandb.Image(sample), "train_step": step})
+        num_channels = sample.shape[1]
+        if num_channels == 4:
+            # 分离 RGB 和 Thermal 通道分别可视化
+            rgb = sample[:, :3, :, :]
+            thermal = sample[:, 3:4, :, :].repeat(1, 3, 1, 1)  # 扩展为3通道便于可视化
+            
+            rgb_grid = array2grid(rgb)
+            thermal_grid = array2grid(thermal)
+            
+            wandb.log({
+                "samples_rgb": wandb.Image(rgb_grid),
+                "samples_thermal": wandb.Image(thermal_grid),
+                "train_step": step
+            })
+        else:
+            # 标准 3 通道或 1 通道图像
+            sample_grid = array2grid(sample)
+            wandb.log({"samples": wandb.Image(sample_grid), "train_step": step})
 
 
 def array2grid(x):
